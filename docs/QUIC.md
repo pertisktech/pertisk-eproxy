@@ -8,7 +8,7 @@ Chrome advertises **1472** bytes and drops oversized packets (`ERR_MSG_TOO_BIG`)
 
 ## Upstream erlang_quic status
 
-Tracked pin is **`3.3.0`** (see `rebar.config`). Upstream since 1.4.0 includes the Chromium interop fix for oversized TLS handshake flight datagrams (#134/#137). Highlights through **3.3.0**: hostname/EKU cert checks, secret redaction, BBRv3, ACK frequency, idle/timer CPU cuts, GSO fallback, ordered stream writes, safer 0-RTT, never-indexed QPACK, handshake-refuse cleanup. OTP **27+** is required (CI/RPM already use 27–29).
+Tracked pin is **`3.4.0`** (see `rebar.config`). Upstream since 1.4.0 includes the Chromium interop fix for oversized TLS handshake flight datagrams (#134/#137). Highlights through **3.4.0**: hostname/EKU cert checks, secret redaction, BBRv3, ACK frequency, GSO fallback, ordered stream writes, safer 0-RTT, never-indexed QPACK, unvalidated-connection bounds, cancel stops H3 handlers, quieter peer-refusal logs, `quic:server_name/1`. OTP **27+** is required (CI/RPM already use 27–29).
 
 Local `scripts/patch-quic.sh` still applies two HTTP/3 helpers not upstream yet: listener `max_early_data` + ticket disable when 0, and PSK-resume anti-amplification. H3 draining is upstream via `critical_streams_failed/2` (3.2+). QPACK RIC / inet6 / SNI passthrough are already upstream.
 

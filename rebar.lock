@@ -40,7 +40,7 @@
  {<<"quantile_estimator">>,{pkg,<<"quantile_estimator">>,<<"0.2.1">>},1},
  {<<"quic">>,
   {git,"https://github.com/benoitc/erlang_quic.git",
-       {ref,"03cbe6c3f1ed0b645f075ddf6c14148baddec27c"}},
+       {ref,"67a95b13fe2c884cbf32120bd8c66ff2c147675d"}},
   0},
  {<<"quicer">>,
   {git,"https://github.com/emqx/quic.git",
