@@ -111,41 +111,63 @@ LISTENER=$(find "${ROOT}/_build" -path '*/quic/src/quic_listener.erl' 2>/dev/nul
 
 # H3 shutdown handling: treat peer-close and draining as normal exits so
 # expected QUIC teardown does not show up as crash reports.
+# quic >= 3.2 returns {error,_} from open_typed_stream/send and routes failures
+# through critical_streams_failed/2 — the old catch/badmatch patch no longer applies.
+h3_draining_patch_enabled=1
+case "$QUIC_VSN" in
+  3.[2-9]*|3.[1-9][0-9]*|[4-9].*)
+    h3_draining_patch_enabled=0
+    ;;
+esac
+
 h3_found=0
-for f in $(find "${ROOT}/_build" -path '*/quic/src/h3/quic_h3_connection.erl' 2>/dev/null | sort -u); do
-  h3_found=1
+if [ "$h3_draining_patch_enabled" -eq 1 ]; then
+  for f in $(find "${ROOT}/_build" -path '*/quic/src/h3/quic_h3_connection.erl' 2>/dev/null | sort -u); do
+    h3_found=1
 
-  if grep -q 'catch open_critical_streams(State)' "$f" && grep -q "'EXIT', {{badmatch, {error, {invalid_state, draining}}}, _}" "$f"; then
-    continue
+    # Already rewritten upstream (or previously patched).
+    if grep -q 'critical_streams_failed(' "$f"; then
+      continue
+    fi
+
+    if grep -q 'catch open_critical_streams(State)' "$f" && grep -q "'EXIT', {{badmatch, {error, {invalid_state, draining}}}, _}" "$f"; then
+      continue
+    fi
+
+    perl -i -0pe '
+      s/h3_connecting\(enter, _OldState, State\) ->\n    %% Open critical streams and send SETTINGS\n    case open_critical_streams\(State\) of\n        \{ok, State1\} ->\n            case send_settings\(State1\) of\n                \{ok, State2\} ->\n                    \{keep_state, State2\};\n                \{error, Reason\} ->\n                    \{stop, \{error, Reason\}\}\n            end;\n        \{error, Reason\} ->\n            \{stop, \{error, Reason\}\}\n    end;/h3_connecting(enter, _OldState, State) ->\n    %% Open critical streams and send SETTINGS.\n    %% During shutdown\/draining, older quic code can raise badmatch from\n    %% open_critical_streams\/1 (ok = quic:send_data(...)). Catch and close\n    %% cleanly instead of crashing the state machine.\n    case catch open_critical_streams(State) of\n        {ok, State1} ->\n            case send_settings(State1) of\n                {ok, State2} ->\n                    {keep_state, State2};\n                {error, {invalid_state, draining}} ->\n                    {stop, normal};\n                {error, Reason} ->\n                    {stop, {error, Reason}}\n            end;\n        {error, {invalid_state, draining}} ->\n            {stop, normal};\n        {'\''EXIT'\'', {{badmatch, {error, {invalid_state, draining}}}, _}} ->\n            {stop, normal};\n        {'\''EXIT'\'', Reason} ->\n            {stop, {error, Reason}};\n        {error, Reason} ->\n            {stop, {error, Reason}}\n    end;/s;
+      s/h3_connecting\(enter, _OldState, State\) ->\n    %% Open critical streams and send SETTINGS\n    case open_critical_streams\(State\) of\n        \{ok, State1\} ->\n            case send_settings\(State1\) of\n                \{ok, State2\} ->\n                    \{keep_state, State2\};\n                \{error, \{invalid_state, draining\}\} ->\n                    \{keep_state, State1, \[\{next_event, cast, close\}\]\};\n                \{error, Reason\} ->\n                    \{stop, \{error, Reason\}\}\n            end;\n        \{error, \{invalid_state, draining\}\} ->\n            \{keep_state, State, \[\{next_event, cast, close\}\]\};\n        \{error, Reason\} ->\n            \{stop, \{error, Reason\}\}\n    end;/h3_connecting(enter, _OldState, State) ->\n    %% Open critical streams and send SETTINGS.\n    %% During shutdown\/draining, older quic code can raise badmatch from\n    %% open_critical_streams\/1 (ok = quic:send_data(...)). Catch and close\n    %% cleanly instead of crashing the state machine.\n    case catch open_critical_streams(State) of\n        {ok, State1} ->\n            case send_settings(State1) of\n                {ok, State2} ->\n                    {keep_state, State2};\n                {error, {invalid_state, draining}} ->\n                    {stop, normal};\n                {error, Reason} ->\n                    {stop, {error, Reason}}\n            end;\n        {error, {invalid_state, draining}} ->\n            {stop, normal};\n        {'\''EXIT'\'', {{badmatch, {error, {invalid_state, draining}}}, _}} ->\n            {stop, normal};\n        {'\''EXIT'\'', Reason} ->\n            {stop, {error, Reason}};\n        {error, Reason} ->\n            {stop, {error, Reason}}\n    end;/s;
+      s/\{stop, quic_closed, State\}/\{stop, normal, State\}/g
+    ' "$f"
+
+    rm -f "$(dirname "$f")/../../ebin/quic_h3_connection.beam" 2>/dev/null || true
+  done
+
+  if [ "$h3_found" -eq 0 ]; then
+    echo "patch-quic: warning: no quic_h3_connection.erl under _build (run rebar3 get-deps first)" >&2
   fi
-
-  perl -i -0pe '
-    s/h3_connecting\(enter, _OldState, State\) ->\n    %% Open critical streams and send SETTINGS\n    case open_critical_streams\(State\) of\n        \{ok, State1\} ->\n            case send_settings\(State1\) of\n                \{ok, State2\} ->\n                    \{keep_state, State2\};\n                \{error, Reason\} ->\n                    \{stop, \{error, Reason\}\}\n            end;\n        \{error, Reason\} ->\n            \{stop, \{error, Reason\}\}\n    end;/h3_connecting(enter, _OldState, State) ->\n    %% Open critical streams and send SETTINGS.\n    %% During shutdown\/draining, older quic code can raise badmatch from\n    %% open_critical_streams\/1 (ok = quic:send_data(...)). Catch and close\n    %% cleanly instead of crashing the state machine.\n    case catch open_critical_streams(State) of\n        {ok, State1} ->\n            case send_settings(State1) of\n                {ok, State2} ->\n                    {keep_state, State2};\n                {error, {invalid_state, draining}} ->\n                    {stop, normal};\n                {error, Reason} ->\n                    {stop, {error, Reason}}\n            end;\n        {error, {invalid_state, draining}} ->\n            {stop, normal};\n        {'\''EXIT'\'', {{badmatch, {error, {invalid_state, draining}}}, _}} ->\n            {stop, normal};\n        {'\''EXIT'\'', Reason} ->\n            {stop, {error, Reason}};\n        {error, Reason} ->\n            {stop, {error, Reason}}\n    end;/s;
-    s/h3_connecting\(enter, _OldState, State\) ->\n    %% Open critical streams and send SETTINGS\n    case open_critical_streams\(State\) of\n        \{ok, State1\} ->\n            case send_settings\(State1\) of\n                \{ok, State2\} ->\n                    \{keep_state, State2\};\n                \{error, \{invalid_state, draining\}\} ->\n                    \{keep_state, State1, \[\{next_event, cast, close\}\]\};\n                \{error, Reason\} ->\n                    \{stop, \{error, Reason\}\}\n            end;\n        \{error, \{invalid_state, draining\}\} ->\n            \{keep_state, State, \[\{next_event, cast, close\}\]\};\n        \{error, Reason\} ->\n            \{stop, \{error, Reason\}\}\n    end;/h3_connecting(enter, _OldState, State) ->\n    %% Open critical streams and send SETTINGS.\n    %% During shutdown\/draining, older quic code can raise badmatch from\n    %% open_critical_streams\/1 (ok = quic:send_data(...)). Catch and close\n    %% cleanly instead of crashing the state machine.\n    case catch open_critical_streams(State) of\n        {ok, State1} ->\n            case send_settings(State1) of\n                {ok, State2} ->\n                    {keep_state, State2};\n                {error, {invalid_state, draining}} ->\n                    {stop, normal};\n                {error, Reason} ->\n                    {stop, {error, Reason}}\n            end;\n        {error, {invalid_state, draining}} ->\n            {stop, normal};\n        {'\''EXIT'\'', {{badmatch, {error, {invalid_state, draining}}}, _}} ->\n            {stop, normal};\n        {'\''EXIT'\'', Reason} ->\n            {stop, {error, Reason}};\n        {error, Reason} ->\n            {stop, {error, Reason}}\n    end;/s;
-    s/\{stop, quic_closed, State\}/\{stop, normal, State\}/g
-  ' "$f"
-
-  rm -f "$(dirname "$f")/../../ebin/quic_h3_connection.beam" 2>/dev/null || true
-done
-
-if [ "$h3_found" -eq 0 ]; then
-  echo "patch-quic: warning: no quic_h3_connection.erl under _build (run rebar3 get-deps first)" >&2
-fi
-H3=$(find "${ROOT}/_build" -path '*/quic/src/h3/quic_h3_connection.erl' 2>/dev/null | head -1)
-if [ -n "$H3" ]; then
-  grep -q 'catch open_critical_streams(State)' "$H3" || {
-    echo "patch-quic: h3 safety patch missing in $H3" >&2
-    exit 1
-  }
-  grep -q '{stop, normal};' "$H3" || {
-    echo "patch-quic: h3 draining-stop patch missing in $H3" >&2
-    exit 1
-  }
-  if grep -q 'next_event, cast, close' "$H3"; then
-    echo "patch-quic: illegal state_enter next_event still present in $H3" >&2
-    exit 1
+  H3=$(find "${ROOT}/_build" -path '*/quic/src/h3/quic_h3_connection.erl' 2>/dev/null | head -1)
+  if [ -n "$H3" ]; then
+    if grep -q 'critical_streams_failed(' "$H3"; then
+      echo "patch-quic: h3 draining handled upstream (critical_streams_failed) in quic ${QUIC_VSN:-unknown}"
+    else
+      grep -q 'catch open_critical_streams(State)' "$H3" || {
+        echo "patch-quic: h3 safety patch missing in $H3" >&2
+        exit 1
+      }
+      grep -q '{stop, normal};' "$H3" || {
+        echo "patch-quic: h3 draining-stop patch missing in $H3" >&2
+        exit 1
+      }
+      if grep -q 'next_event, cast, close' "$H3"; then
+        echo "patch-quic: illegal state_enter next_event still present in $H3" >&2
+        exit 1
+      fi
+      echo "patch-quic: h3 state-enter safety ok"
+    fi
   fi
-  echo "patch-quic: h3 state-enter safety ok"
+else
+  echo "patch-quic: skipping h3 draining catch patch for quic ${QUIC_VSN:-unknown}"
 fi
 
 # H3 SNI support: preserve TLS override fields when translating quic_h3 server
